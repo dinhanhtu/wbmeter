@@ -9,8 +9,15 @@
 
 mod level;
 
+extern "C" {
+    fn prctl(option: i32, arg2: u64, ...) -> i32;
+}
+const PR_SET_PDEATHSIG: i32 = 1;
+const SIGTERM: u64 = 15;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -114,6 +121,15 @@ fn run(o: &Opts) -> Result<(), String> {
     .args(["-P", "node.name=wbmeter", "-P", "media.name=wbmeter"]);
     if let Some(t) = &o.target {
         cmd.args(["--target", t]);
+    }
+    // pw-cat is passive: while nothing plays it writes nothing, so it would never see a
+    // closed pipe. Have the kernel stop it when wbmeter dies (waybar reload, SIGKILL).
+    // SAFETY: prctl is async-signal-safe and runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            Ok(())
+        });
     }
     let mut child = cmd
         .arg("-")
