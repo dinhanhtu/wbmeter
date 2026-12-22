@@ -3,9 +3,9 @@
 // One `pw-cat` records the default sink's monitor, passive, so it never keeps an
 // idle sink awake. It is asked for the graph's own 48 kHz stereo: no resampling,
 // and its 4 KiB pipe writes then arrive every ~21 ms (8 kHz mono would batch them
-// into 256 ms). Each window gets a peak and an RMS (no FFT) and
-// a line of waybar JSON is printed only when it changed. While nothing plays the
-// process blocks on the pipe and wakes no timer.
+// into 256 ms). Each window gets a peak and an RMS per channel (no FFT) and
+// a line of waybar JSON, a left and a right VU bar, is printed only when it changed.
+// While nothing plays the process blocks on the pipe and wakes no timer.
 
 mod level;
 
@@ -15,20 +15,19 @@ extern "C" {
 const PR_SET_PDEATHSIG: i32 = 1;
 const SIGTERM: u64 = 15;
 
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use level::{dbfs, glyph, normalise, Ballistics, Window};
+use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, TRACK};
 
 const USAGE: &str = "\
-wbmeter [options]   waybar custom module: output level bars (exec, return-type json)
+wbmeter [options]   waybar custom module: left and right VU bars, centre-out (exec, return-type json)
 
   --target NAME|ID   sink or node to meter (default: the default sink)
-  --bars N           glyphs of history shown, 1-32 (default 8)
+  --bars N           cells per channel bar, 1-32 (default 8)
   --interval MS      one reading per MS, 20-1000 (default 50)
   --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
   --fall MS          time for the bars to fall from full scale (default 600)
@@ -155,18 +154,10 @@ fn run(o: &Opts) -> Result<(), String> {
     });
 
     let fall = o.interval.as_secs_f64() * 1000.0 / o.fall_ms;
-    let mut needle = Ballistics::default();
-    let mut history: VecDeque<f64> = VecDeque::from(vec![0.0; o.bars]);
-    let mut window = Window::default();
+    let mut channels = [Channel::default(), Channel::default()];
+    let mut stereo = Stereo::default();
     // Waybar shows the module from the first line on, so say "silent" up front.
-    let mut last = Line::level(
-        &history,
-        0.0,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-        o.colour,
-    )
-    .json();
+    let mut last = Line::level(&[Reading::SILENT; 2], o.bars, o.colour).json();
     emit_json(&last);
     let mut idle = true;
     let mut deadline = Instant::now() + o.interval;
@@ -190,7 +181,7 @@ fn run(o: &Opts) -> Result<(), String> {
             }
         };
         if let Some(chunk) = got {
-            window.add_s16le(&chunk);
+            stereo.add_s16le(&chunk);
             idle = false;
         }
         if Instant::now() < deadline {
@@ -201,23 +192,14 @@ fn run(o: &Opts) -> Result<(), String> {
             deadline = Instant::now() + o.interval;
         }
 
-        let db = if window.is_empty() {
-            f64::NEG_INFINITY
-        } else {
-            dbfs(window.rms())
-        };
-        let shown = needle.step(normalise(db, o.floor_db), fall);
-        let peak_db = if window.is_empty() {
-            f64::NEG_INFINITY
-        } else {
-            dbfs(f64::from(window.peak()))
-        };
-        window = Window::default();
-        history.pop_front();
-        history.push_back(shown);
-        idle = shown == 0.0 && history.iter().all(|l| *l == 0.0);
+        let [left, right] = stereo.take();
+        let readings = [
+            channels[0].step(&left, o.floor_db, fall),
+            channels[1].step(&right, o.floor_db, fall),
+        ];
+        idle = channels.iter().all(Channel::is_idle);
 
-        let line = Line::level(&history, shown, db, peak_db, o.colour);
+        let line = Line::level(&readings, o.bars, o.colour);
         let json = line.json();
         if json != last {
             emit_json(&json);
@@ -240,35 +222,54 @@ struct Line {
 }
 
 impl Line {
-    fn level(history: &VecDeque<f64>, shown: f64, db: f64, peak_db: f64, colour: bool) -> Line {
-        let class = match shown {
+    /// `bars` is the cell count of each channel's bar; the class and percentage follow the louder one.
+    fn level(readings: &[Reading; 2], bars: usize, colour: bool) -> Line {
+        let loudest = readings[0].shown.max(readings[1].shown);
+        let class = match loudest {
             l if l < 0.02 => "silent",
             l if l < 0.5 => "low",
             l if l < 0.8 => "mid",
             _ => "high",
         };
-        let tooltip = if db.is_finite() {
-            format!("Output level {db:.0} dBFS RMS, peak {peak_db:.0} dBFS")
-        } else {
-            "Output level: silence".to_string()
+        let side = |name: &str, r: &Reading| {
+            if r.db.is_finite() {
+                format!("{name} {:.0} dBFS RMS, peak {:.0} dBFS", r.db, r.peak_db)
+            } else {
+                format!("{name} silence")
+            }
         };
+        let tooltip = format!(
+            "{}\n{}",
+            side("Left", &readings[0]),
+            side("Right", &readings[1])
+        );
+        let label = |s: &str| {
+            if colour {
+                format!("<span foreground=\"{LABEL}\">{s}</span>")
+            } else {
+                s.to_string()
+            }
+        };
+        // Both bars grow away from the centre: the right one reads left to right, the
+        // left one is built innermost-first and then reversed.
+        let left: String = cells(readings[0].shown, bars)
+            .iter()
+            .rev()
+            .map(|c| cell_markup(c, true, colour))
+            .collect();
+        let right: String = cells(readings[1].shown, bars)
+            .iter()
+            .map(|c| cell_markup(c, false, colour))
+            .collect();
         Line {
-            text: history
-                .iter()
-                .map(|l| {
-                    if colour {
-                        format!(
-                            "<span foreground=\"{}\">{}</span>",
-                            level::colour(*l),
-                            glyph(*l)
-                        )
-                    } else {
-                        glyph(*l).to_string()
-                    }
-                })
-                .collect(),
+            text: format!(
+                "{left} {} {} {} {right}",
+                label("L"),
+                label("|"),
+                label("R")
+            ),
             class,
-            percentage: (shown * 100.0).round() as u32,
+            percentage: (loudest * 100.0).round() as u32,
             tooltip,
         }
     }
@@ -290,6 +291,33 @@ impl Line {
             self.percentage,
             escape(&self.tooltip)
         )
+    }
+}
+
+/// One cell of a bar. A block glyph can only be filled from its left, so a mirrored (left)
+/// cell draws the *unlit* part as the glyph and the lit part as its background.
+fn cell_markup(c: &Cell, mirrored: bool, colour: bool) -> String {
+    let k = c.eighths.min(8);
+    if !colour {
+        return match (k, mirrored) {
+            (0, _) => '▁',
+            (k, false) => FILL[k - 1],
+            (7..=8, true) => '█',
+            (3..=6, true) => '▐',
+            (_, true) => '▕',
+        }
+        .to_string();
+    }
+    let on = level::ramp(c.position);
+    let span = |fg: &str, bg: Option<&str>, glyph: char| match bg {
+        Some(bg) => format!("<span foreground=\"{fg}\" background=\"{bg}\">{glyph}</span>"),
+        None => format!("<span foreground=\"{fg}\">{glyph}</span>"),
+    };
+    match (k, mirrored) {
+        (0, _) => span(TRACK, None, '█'),
+        (8, _) => span(&on, None, '█'),
+        (k, false) => span(&on, Some(TRACK), FILL[k - 1]),
+        (k, true) => span(TRACK, Some(&on), FILL[7 - k]),
     }
 }
 
@@ -359,12 +387,67 @@ mod tests {
     }
 
     #[test]
-    fn silence_has_its_own_class_and_an_all_floor_bar() {
-        let h: VecDeque<f64> = VecDeque::from(vec![0.0; 4]);
-        let l = Line::level(&h, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY, false);
+    fn silence_has_its_own_class_and_two_empty_bars() {
+        let l = Line::level(&[Reading::SILENT; 2], 4, false);
         assert_eq!(
             (l.class, l.percentage, l.text.as_str()),
-            ("silent", 0, "▁▁▁▁")
+            ("silent", 0, "▁▁▁▁ L | R ▁▁▁▁")
         );
+    }
+
+    #[test]
+    fn each_channel_has_its_own_bar_and_the_louder_sets_the_class() {
+        let loud = Reading {
+            shown: 1.0,
+            db: -1.0,
+            peak_db: 0.0,
+        };
+        let quiet = Reading {
+            shown: 0.25,
+            db: -45.0,
+            peak_db: -40.0,
+        };
+        let l = Line::level(&[quiet, loud], 4, false);
+        assert_eq!(l.text, "▁▁▁█ L | R ████");
+        assert_eq!((l.class, l.percentage), ("high", 100));
+        assert!(l.tooltip.starts_with("Left -45 dBFS RMS"));
+        assert!(l.tooltip.contains("\nRight -1 dBFS RMS"));
+    }
+
+    #[test]
+    fn coloured_text_is_pango_spans_with_a_dim_track() {
+        let l = Line::level(&[Reading::SILENT; 2], 2, true);
+        assert!(l
+            .text
+            .contains(&format!("<span foreground=\"{LABEL}\">|</span>")));
+        // 2 + 2 track cells, and the L, |, R labels.
+        assert_eq!(l.text.matches("<span").count(), 2 + 2 + 3);
+    }
+
+    #[test]
+    fn a_half_lit_cell_is_mirrored_on_the_left_by_swapping_ink_and_track() {
+        let half = Reading {
+            shown: 0.5,
+            db: -30.0,
+            peak_db: -30.0,
+        };
+        let l = Line::level(&[half; 2], 1, true);
+        let on = level::ramp(0.5);
+        let left = format!("<span foreground=\"{TRACK}\" background=\"{on}\">▌</span>");
+        let right = format!("<span foreground=\"{on}\" background=\"{TRACK}\">▌</span>");
+        assert!(l.text.starts_with(&left), "{}", l.text);
+        assert!(l.text.ends_with(&right), "{}", l.text);
+    }
+
+    #[test]
+    fn plain_left_cells_use_right_aligned_blocks() {
+        let c = |eighths| Cell {
+            eighths,
+            position: 0.5,
+        };
+        assert_eq!(cell_markup(&c(8), true, false), "█");
+        assert_eq!(cell_markup(&c(4), true, false), "▐");
+        assert_eq!(cell_markup(&c(1), true, false), "▕");
+        assert_eq!(cell_markup(&c(4), false, false), "▌");
     }
 }

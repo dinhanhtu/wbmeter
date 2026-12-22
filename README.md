@@ -1,6 +1,6 @@
 # wbmeter
 
-A level meter for [waybar](https://github.com/Alexays/Waybar) without cava.
+A stereo level meter for [waybar](https://github.com/Alexays/Waybar) without cava: two VU bars around a centre divider (`xxxx L | R xxxx`), both growing outward, each coloured green to red along its length.
 
 Same idea as the Raspberry Pi dashboard's meter: measure peak and RMS of audio
 that is already flowing, instead of running a second analyser. No FFT, no
@@ -10,7 +10,7 @@ spectrum, no extra node in your filter chain.
   idle sink, and delivers nothing while nothing plays.
 - Silent and fully decayed: the process blocks on the pipe, no timer wakeups.
 - Prints one line of waybar JSON only when the value changes (default 50 ms
-  steps, bars fall over 600 ms).
+  steps, bars fall over 600 ms). Each channel is measured separately.
 
 Needs `pw-cat` (PipeWire) on `PATH`.
 
@@ -37,10 +37,11 @@ waybar restarts it if `restart-interval` is set).
 
 ```
 --target NAME|ID   sink or node to meter (default: the default sink)
---bars N           glyphs of history shown, 1-32 (default 8)
+--bars N           cells per channel bar, 1-32 (default 8)
 --interval MS      one reading per MS, 20-1000 (default 50)
 --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
 --fall MS          time for the bars to fall from full scale (default 600)
+--plain            no colours: plain text, not Pango markup
 ```
 
 `cargo build --release`, then copy `target/release/wbmeter` onto `PATH`.
