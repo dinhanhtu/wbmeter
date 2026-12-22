@@ -32,6 +32,7 @@ wbmeter [options]   waybar custom module: output level bars (exec, return-type j
   --interval MS      one reading per MS, 20-1000 (default 50)
   --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
   --fall MS          time for the bars to fall from full scale (default 600)
+  --plain            no colours: bars are plain text, not Pango markup
   -h, --help         this text";
 
 struct Opts {
@@ -40,6 +41,7 @@ struct Opts {
     interval: Duration,
     floor_db: f64,
     fall_ms: f64,
+    colour: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -49,6 +51,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         interval: Duration::from_millis(50),
         floor_db: -60.0,
         fall_ms: 600.0,
+        colour: true,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -63,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                     )
             }
             "--floor" => o.floor_db = number(&value("--floor")?, "--floor", -90.0, -20.0)?,
+            "--plain" => o.colour = false,
             "--fall" => o.fall_ms = number(&value("--fall")?, "--fall", 50.0, 10_000.0)?,
             other => return Err(format!("unknown option {other}")),
         }
@@ -155,7 +159,14 @@ fn run(o: &Opts) -> Result<(), String> {
     let mut history: VecDeque<f64> = VecDeque::from(vec![0.0; o.bars]);
     let mut window = Window::default();
     // Waybar shows the module from the first line on, so say "silent" up front.
-    let mut last = Line::level(&history, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY).json();
+    let mut last = Line::level(
+        &history,
+        0.0,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        o.colour,
+    )
+    .json();
     emit_json(&last);
     let mut idle = true;
     let mut deadline = Instant::now() + o.interval;
@@ -206,7 +217,7 @@ fn run(o: &Opts) -> Result<(), String> {
         history.push_back(shown);
         idle = shown == 0.0 && history.iter().all(|l| *l == 0.0);
 
-        let line = Line::level(&history, shown, db, peak_db);
+        let line = Line::level(&history, shown, db, peak_db, o.colour);
         let json = line.json();
         if json != last {
             emit_json(&json);
@@ -229,7 +240,7 @@ struct Line {
 }
 
 impl Line {
-    fn level(history: &VecDeque<f64>, shown: f64, db: f64, peak_db: f64) -> Line {
+    fn level(history: &VecDeque<f64>, shown: f64, db: f64, peak_db: f64, colour: bool) -> Line {
         let class = match shown {
             l if l < 0.02 => "silent",
             l if l < 0.5 => "low",
@@ -242,7 +253,20 @@ impl Line {
             "Output level: silence".to_string()
         };
         Line {
-            text: history.iter().map(|l| glyph(*l)).collect(),
+            text: history
+                .iter()
+                .map(|l| {
+                    if colour {
+                        format!(
+                            "<span foreground=\"{}\">{}</span>",
+                            level::colour(*l),
+                            glyph(*l)
+                        )
+                    } else {
+                        glyph(*l).to_string()
+                    }
+                })
+                .collect(),
             class,
             percentage: (shown * 100.0).round() as u32,
             tooltip,
@@ -337,7 +361,7 @@ mod tests {
     #[test]
     fn silence_has_its_own_class_and_an_all_floor_bar() {
         let h: VecDeque<f64> = VecDeque::from(vec![0.0; 4]);
-        let l = Line::level(&h, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let l = Line::level(&h, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY, false);
         assert_eq!(
             (l.class, l.percentage, l.text.as_str()),
             ("silent", 0, "▁▁▁▁")

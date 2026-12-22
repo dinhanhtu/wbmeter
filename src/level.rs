@@ -65,6 +65,32 @@ impl Ballistics {
     }
 }
 
+/// Bar colour for a 0..=1 level: green, through amber at 0.65, to red at full scale.
+/// A bar at the floor is dim instead, so silence does not read as "quiet but green".
+pub fn colour(level: f64) -> String {
+    const DIM: (u8, u8, u8) = (0x4a, 0x62, 0x75);
+    const STOPS: [(f64, (u8, u8, u8)); 3] = [
+        (0.0, (0x4f, 0xd1, 0x8b)),
+        (0.65, (0xff, 0xc0, 0x40)),
+        (1.0, (0xff, 0x55, 0x55)),
+    ];
+    let l = level.clamp(0.0, 1.0);
+    let (r, g, b) = if l < 0.02 {
+        DIM
+    } else {
+        let hi = STOPS
+            .iter()
+            .position(|(at, _)| l <= *at)
+            .unwrap_or(STOPS.len() - 1)
+            .max(1);
+        let ((a0, c0), (a1, c1)) = (STOPS[hi - 1], STOPS[hi]);
+        let t = (l - a0) / (a1 - a0);
+        let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
+        (mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2))
+    };
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 const GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// One bar glyph for a 0..=1 level.
@@ -136,6 +162,17 @@ mod tests {
         let mut b = Ballistics::default();
         b.step(0.05, 0.1);
         assert_eq!(b.step(0.0, 0.1), 0.0);
+    }
+
+    #[test]
+    fn colour_runs_green_amber_red_and_floor_is_dim() {
+        assert_eq!(colour(0.0), "#4a6275");
+        assert_ne!(colour(0.02), colour(0.0));
+        assert_eq!(colour(0.65), "#ffc040");
+        assert_eq!(colour(1.0), "#ff5555");
+        assert_eq!(colour(3.0), "#ff5555");
+        // Just above the floor is still essentially the green stop.
+        assert!(colour(0.03).starts_with("#5"));
     }
 
     #[test]
