@@ -1,0 +1,46 @@
+# wbmeter
+
+A level meter for [waybar](https://github.com/Alexays/Waybar) without cava.
+
+Same idea as the Raspberry Pi dashboard's meter: measure peak and RMS of audio
+that is already flowing, instead of running a second analyser. No FFT, no
+spectrum, no extra node in your filter chain.
+
+- One passive `pw-cat` monitor stream on the default sink. It never wakes an
+  idle sink, and delivers nothing while nothing plays.
+- Silent and fully decayed: the process blocks on the pipe, no timer wakeups.
+- Prints one line of waybar JSON only when the value changes (default 50 ms
+  steps, bars fall over 600 ms).
+
+Needs `pw-cat` (PipeWire) on `PATH`.
+
+## Waybar
+
+```jsonc
+"custom/meter": {
+    "exec": "wbmeter --bars 8",
+    "return-type": "json",
+    "format": "{}",
+    "tooltip": true
+}
+```
+
+Classes: `silent`, `low`, `mid`, `high`, and `off` (pw-cat ended; wbmeter exits 1,
+waybar restarts it if `restart-interval` is set).
+
+```css
+#custom-meter.silent { opacity: 0.4; }
+#custom-meter.high   { color: #ff5555; }
+```
+
+## Options
+
+```
+--target NAME|ID   sink or node to meter (default: the default sink)
+--bars N           glyphs of history shown, 1-32 (default 8)
+--interval MS      one reading per MS, 20-1000 (default 50)
+--floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
+--fall MS          time for the bars to fall from full scale (default 600)
+```
+
+`cargo build --release`, then copy `target/release/wbmeter` onto `PATH`.

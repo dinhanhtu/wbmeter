@@ -1,0 +1,330 @@
+// wbmeter: a level meter for waybar without cava.
+//
+// One `pw-cat` records the default sink's monitor, passive, so it never keeps an
+// idle sink awake. It is asked for the graph's own 48 kHz stereo: no resampling,
+// and its 4 KiB pipe writes then arrive every ~21 ms (8 kHz mono would batch them
+// into 256 ms). Each window gets a peak and an RMS (no FFT) and
+// a line of waybar JSON is printed only when it changed. While nothing plays the
+// process blocks on the pipe and wakes no timer.
+
+mod level;
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use level::{dbfs, glyph, normalise, Ballistics, Window};
+
+const USAGE: &str = "\
+wbmeter [options]   waybar custom module: output level bars (exec, return-type json)
+
+  --target NAME|ID   sink or node to meter (default: the default sink)
+  --bars N           glyphs of history shown, 1-32 (default 8)
+  --interval MS      one reading per MS, 20-1000 (default 50)
+  --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
+  --fall MS          time for the bars to fall from full scale (default 600)
+  -h, --help         this text";
+
+struct Opts {
+    target: Option<String>,
+    bars: usize,
+    interval: Duration,
+    floor_db: f64,
+    fall_ms: f64,
+}
+
+fn parse_args(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        target: None,
+        bars: 8,
+        interval: Duration::from_millis(50),
+        floor_db: -60.0,
+        fall_ms: 600.0,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--target" => o.target = Some(value("--target")?),
+            "--bars" => o.bars = number(&value("--bars")?, "--bars", 1.0, 32.0)? as usize,
+            "--interval" => {
+                o.interval =
+                    Duration::from_millis(
+                        number(&value("--interval")?, "--interval", 20.0, 1000.0)? as u64,
+                    )
+            }
+            "--floor" => o.floor_db = number(&value("--floor")?, "--floor", -90.0, -20.0)?,
+            "--fall" => o.fall_ms = number(&value("--fall")?, "--fall", 50.0, 10_000.0)?,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(o)
+}
+
+fn number(text: &str, name: &str, min: f64, max: f64) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(v) if (min..=max).contains(&v) => Ok(v),
+        _ => Err(format!(
+            "{name} must be a number from {min} to {max}, got {text:?}"
+        )),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let opts = match parse_args(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("wbmeter: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // Leave the bar empty rather than frozen on the last reading.
+            emit(&Line::off(&e));
+            eprintln!("wbmeter: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(o: &Opts) -> Result<(), String> {
+    let mut cmd = Command::new("pw-cat");
+    cmd.args([
+        "--record",
+        "--raw",
+        "--format",
+        "s16",
+        "--rate",
+        "48000",
+        "--channels",
+        "2",
+        "--latency",
+        "20ms",
+    ])
+    .args(["-P", "stream.capture.sink=true", "-P", "node.passive=true"])
+    .args(["-P", "node.name=wbmeter", "-P", "media.name=wbmeter"]);
+    if let Some(t) = &o.target {
+        cmd.args(["--target", t]);
+    }
+    let mut child = cmd
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start pw-cat: {e}"))?;
+    let mut pipe = child.stdout.take().ok_or("pw-cat has no stdout")?;
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let fall = o.interval.as_secs_f64() * 1000.0 / o.fall_ms;
+    let mut needle = Ballistics::default();
+    let mut history: VecDeque<f64> = VecDeque::from(vec![0.0; o.bars]);
+    let mut window = Window::default();
+    // Waybar shows the module from the first line on, so say "silent" up front.
+    let mut last = Line::level(&history, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY).json();
+    emit_json(&last);
+    let mut idle = true;
+    let mut deadline = Instant::now() + o.interval;
+
+    loop {
+        // Fully decayed and nothing arriving: block until audio shows up again, so an
+        // idle desktop costs no timer wakeups.
+        let got = if idle {
+            match rx.recv() {
+                Ok(c) => {
+                    deadline = Instant::now() + o.interval;
+                    Some(c)
+                }
+                Err(_) => return Err(gone(&mut child)),
+            }
+        } else {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(gone(&mut child)),
+            }
+        };
+        if let Some(chunk) = got {
+            window.add_s16le(&chunk);
+            idle = false;
+        }
+        if Instant::now() < deadline {
+            continue;
+        }
+        deadline += o.interval;
+        if deadline < Instant::now() {
+            deadline = Instant::now() + o.interval;
+        }
+
+        let db = if window.is_empty() {
+            f64::NEG_INFINITY
+        } else {
+            dbfs(window.rms())
+        };
+        let shown = needle.step(normalise(db, o.floor_db), fall);
+        let peak_db = if window.is_empty() {
+            f64::NEG_INFINITY
+        } else {
+            dbfs(f64::from(window.peak()))
+        };
+        window = Window::default();
+        history.pop_front();
+        history.push_back(shown);
+        idle = shown == 0.0 && history.iter().all(|l| *l == 0.0);
+
+        let line = Line::level(&history, shown, db, peak_db);
+        let json = line.json();
+        if json != last {
+            emit_json(&json);
+            last = json;
+        }
+    }
+}
+
+fn gone(child: &mut std::process::Child) -> String {
+    let _ = child.kill();
+    let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
+    format!("pw-cat ended ({status})")
+}
+
+struct Line {
+    text: String,
+    class: &'static str,
+    percentage: u32,
+    tooltip: String,
+}
+
+impl Line {
+    fn level(history: &VecDeque<f64>, shown: f64, db: f64, peak_db: f64) -> Line {
+        let class = match shown {
+            l if l < 0.02 => "silent",
+            l if l < 0.5 => "low",
+            l if l < 0.8 => "mid",
+            _ => "high",
+        };
+        let tooltip = if db.is_finite() {
+            format!("Output level {db:.0} dBFS RMS, peak {peak_db:.0} dBFS")
+        } else {
+            "Output level: silence".to_string()
+        };
+        Line {
+            text: history.iter().map(|l| glyph(*l)).collect(),
+            class,
+            percentage: (shown * 100.0).round() as u32,
+            tooltip,
+        }
+    }
+
+    fn off(reason: &str) -> Line {
+        Line {
+            text: String::new(),
+            class: "off",
+            percentage: 0,
+            tooltip: reason.to_string(),
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            "{{\"text\":\"{}\",\"class\":\"{}\",\"percentage\":{},\"tooltip\":\"{}\"}}",
+            escape(&self.text),
+            self.class,
+            self.percentage,
+            escape(&self.tooltip)
+        )
+    }
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit(line: &Line) {
+    emit_json(&line.json());
+}
+
+fn emit_json(json: &str) {
+    let mut out = std::io::stdout().lock();
+    // A closed pipe means waybar went away; stop quietly.
+    if writeln!(out, "{json}").and_then(|()| out.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn defaults_follow_the_default_sink() {
+        let o = parse_args(&[]).unwrap();
+        assert!(o.target.is_none());
+        assert_eq!(o.bars, 8);
+        assert_eq!(o.interval, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_bad_or_missing_value_is_refused() {
+        assert!(parse_args(&args(&["--bars", "0"])).is_err());
+        assert!(parse_args(&args(&["--bars", "x"])).is_err());
+        assert!(parse_args(&args(&["--interval", "5"])).is_err());
+        assert!(parse_args(&args(&["--floor", "-10"])).is_err());
+        assert!(parse_args(&args(&["--target"])).is_err());
+        assert!(parse_args(&args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn json_escapes_what_would_break_it() {
+        let l = Line {
+            text: "a\"b\\c\n".into(),
+            class: "low",
+            percentage: 3,
+            tooltip: "t".into(),
+        };
+        assert_eq!(
+            l.json(),
+            "{\"text\":\"a\\\"b\\\\c\\u000a\",\"class\":\"low\",\"percentage\":3,\"tooltip\":\"t\"}"
+        );
+    }
+
+    #[test]
+    fn silence_has_its_own_class_and_an_all_floor_bar() {
+        let h: VecDeque<f64> = VecDeque::from(vec![0.0; 4]);
+        let l = Line::level(&h, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        assert_eq!(
+            (l.class, l.percentage, l.text.as_str()),
+            ("silent", 0, "▁▁▁▁")
+        );
+    }
+}
