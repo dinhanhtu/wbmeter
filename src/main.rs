@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, TRACK};
+use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, PEAK, TRACK};
 
 const USAGE: &str = "\
 wbmeter [options]   waybar custom module: left and right VU bars, centre-out (exec, return-type json)
@@ -153,7 +153,8 @@ fn run(o: &Opts) -> Result<(), String> {
         }
     });
 
-    let fall = o.interval.as_secs_f64() * 1000.0 / o.fall_ms;
+    let tick_ms = o.interval.as_secs_f64() * 1000.0;
+    let fall = tick_ms / o.fall_ms;
     let mut channels = [Channel::default(), Channel::default()];
     let mut stereo = Stereo::default();
     // Waybar shows the module from the first line on, so say "silent" up front.
@@ -194,8 +195,8 @@ fn run(o: &Opts) -> Result<(), String> {
 
         let [left, right] = stereo.take();
         let readings = [
-            channels[0].step(&left, o.floor_db, fall),
-            channels[1].step(&right, o.floor_db, fall),
+            channels[0].step(&left, o.floor_db, fall, tick_ms),
+            channels[1].step(&right, o.floor_db, fall, tick_ms),
         ];
         idle = channels.iter().all(Channel::is_idle);
 
@@ -252,12 +253,12 @@ impl Line {
         };
         // Both bars grow away from the centre: the right one reads left to right, the
         // left one is built innermost-first and then reversed.
-        let left: String = cells(readings[0].shown, bars)
+        let left: String = cells(readings[0].shown, readings[0].peak, bars)
             .iter()
             .rev()
             .map(|c| cell_markup(c, true, colour))
             .collect();
-        let right: String = cells(readings[1].shown, bars)
+        let right: String = cells(readings[1].shown, readings[1].peak, bars)
             .iter()
             .map(|c| cell_markup(c, false, colour))
             .collect();
@@ -298,6 +299,24 @@ impl Line {
 /// cell draws the *unlit* part as the glyph and the lit part as its background.
 fn cell_markup(c: &Cell, mirrored: bool, colour: bool) -> String {
     let k = c.eighths.min(8);
+    if let Some(frac) = c.marker {
+        // A thin line on the inner edge of the cell for the first half of it, on the outer edge
+        // for the rest. It replaces the bar's fill in that cell: the marker is the bar's tip.
+        let glyph = if (frac < 0.5) != mirrored {
+            '▏'
+        } else {
+            '▕'
+        };
+        if !colour {
+            return glyph.to_string();
+        }
+        let bg = if k == 8 {
+            level::ramp(c.position)
+        } else {
+            TRACK.to_string()
+        };
+        return format!("<span foreground=\"{PEAK}\" background=\"{bg}\">{glyph}</span>");
+    }
     if !colour {
         return match (k, mirrored) {
             (0, _) => '▁',
@@ -399,11 +418,13 @@ mod tests {
     fn each_channel_has_its_own_bar_and_the_louder_sets_the_class() {
         let loud = Reading {
             shown: 1.0,
+            peak: 0.0,
             db: -1.0,
             peak_db: 0.0,
         };
         let quiet = Reading {
             shown: 0.25,
+            peak: 0.0,
             db: -45.0,
             peak_db: -40.0,
         };
@@ -428,6 +449,7 @@ mod tests {
     fn a_half_lit_cell_is_mirrored_on_the_left_by_swapping_ink_and_track() {
         let half = Reading {
             shown: 0.5,
+            peak: 0.0,
             db: -30.0,
             peak_db: -30.0,
         };
@@ -444,10 +466,43 @@ mod tests {
         let c = |eighths| Cell {
             eighths,
             position: 0.5,
+            marker: None,
         };
         assert_eq!(cell_markup(&c(8), true, false), "█");
         assert_eq!(cell_markup(&c(4), true, false), "▐");
         assert_eq!(cell_markup(&c(1), true, false), "▕");
         assert_eq!(cell_markup(&c(4), false, false), "▌");
+    }
+
+    #[test]
+    fn the_peak_marker_is_a_thin_line_on_the_nearer_edge_of_its_cell() {
+        let at = |frac: f64| Cell {
+            eighths: 0,
+            position: 0.5,
+            marker: Some(frac),
+        };
+        // Right bar grows left to right: first half of the cell is its left edge.
+        assert_eq!(cell_markup(&at(0.2), false, false), "▏");
+        assert_eq!(cell_markup(&at(0.8), false, false), "▕");
+        // Left bar is the mirror image.
+        assert_eq!(cell_markup(&at(0.2), true, false), "▕");
+        assert_eq!(cell_markup(&at(0.8), true, false), "▏");
+    }
+
+    #[test]
+    fn a_held_peak_beyond_the_bar_is_drawn_in_the_peak_colour() {
+        let r = Reading {
+            shown: 0.25,
+            peak: 0.9,
+            db: -45.0,
+            peak_db: -6.0,
+        };
+        let l = Line::level(&[r, r], 4, true);
+        let lit = format!("foreground=\"{PEAK}\" background=\"{TRACK}\">");
+        assert_eq!(l.text.matches(&lit).count(), 2, "{}", l.text);
+        // Per side: 1 lit cell, 2 track cells and the marker; plus the L, | and R labels.
+        assert_eq!(l.text.matches("<span").count(), 2 * (1 + 2 + 1) + 3);
+        let plain = Line::level(&[r, r], 4, false);
+        assert_eq!(plain.text, "▏▁▁█ L | R █▁▁▕");
     }
 }

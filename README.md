@@ -11,6 +11,8 @@ spectrum, no extra node in your filter chain.
 - Silent and fully decayed: the process blocks on the pipe, no timer wakeups.
 - Prints one line of waybar JSON only when the value changes (default 50 ms
   steps, bars fall over 600 ms). Each channel is measured separately.
+- A thin white peak marker (`▏`/`▕`) sits at the loudest recent peak: held 1.2 s,
+  then sinks at 18 dB/s, like the meter in centuryplay.
 
 Needs `pw-cat` (PipeWire) on `PATH`.
 

@@ -72,17 +72,26 @@ impl Stereo {
     }
 }
 
-/// One channel's displayed state: its needle.
+/// How long the peak marker stays put after a new peak, then how fast it sinks (dB per second).
+/// The same ballistics as centuryplay's VU view.
+pub const PEAK_HOLD_MS: f64 = 1200.0;
+pub const PEAK_FALL_DB_S: f64 = 18.0;
+
+/// One channel's displayed state: its needle and its held peak.
 #[derive(Default)]
 pub struct Channel {
     needle: Ballistics,
     shown: f64,
+    peak: f64,
+    hold_ms: f64,
 }
 
 /// What one window measured for a channel, and the level now shown for it.
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub shown: f64,
+    /// The held peak, 0..=1 like `shown` and never below it.
+    pub peak: f64,
     pub db: f64,
     pub peak_db: f64,
 }
@@ -90,14 +99,16 @@ pub struct Reading {
 impl Reading {
     pub const SILENT: Reading = Reading {
         shown: 0.0,
+        peak: 0.0,
         db: f64::NEG_INFINITY,
         peak_db: f64::NEG_INFINITY,
     };
 }
 
 impl Channel {
-    /// Reads `window` and moves the needle (falling by `fall` per call).
-    pub fn step(&mut self, window: &Window, floor_db: f64, fall: f64) -> Reading {
+    /// Reads `window` and moves the needle (falling by `fall` per call) and the peak marker
+    /// (`dt_ms` is the time since the last call).
+    pub fn step(&mut self, window: &Window, floor_db: f64, fall: f64, dt_ms: f64) -> Reading {
         let (db, peak_db) = if window.is_empty() {
             (f64::NEG_INFINITY, f64::NEG_INFINITY)
         } else {
@@ -105,12 +116,29 @@ impl Channel {
         };
         let shown = self.needle.step(normalise(db, floor_db), fall);
         self.shown = shown;
-        Reading { shown, db, peak_db }
+
+        let seen = normalise(peak_db, floor_db);
+        if seen >= self.peak {
+            self.peak = seen;
+            self.hold_ms = PEAK_HOLD_MS;
+        } else if self.hold_ms > 0.0 {
+            self.hold_ms = (self.hold_ms - dt_ms).max(0.0);
+        } else {
+            self.peak = (self.peak - PEAK_FALL_DB_S / -floor_db * dt_ms / 1000.0).max(0.0);
+        }
+        self.peak = self.peak.max(shown);
+
+        Reading {
+            shown,
+            peak: self.peak,
+            db,
+            peak_db,
+        }
     }
 
-    /// Fully decayed to the floor.
+    /// Needle and peak marker both decayed to the floor.
     pub fn is_idle(&self) -> bool {
-        self.shown == 0.0
+        self.shown == 0.0 && self.peak == 0.0
     }
 }
 
@@ -165,25 +193,35 @@ pub fn ramp(position: f64) -> String {
 /// The unlit part of a bar, and the dim `L`, `R` and `|` around it.
 pub const TRACK: &str = "#143049";
 pub const LABEL: &str = "#4a6275";
+/// The peak marker.
+pub const PEAK: &str = "#f2f7ff";
 
 /// Left-aligned blocks, one to eight eighths of a cell wide.
 pub const FILL: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 
-/// One cell of a bar: how many eighths of it are lit, counted from its inner edge, and
-/// its centre position 0..=1 along the bar from the centre out.
+/// One cell of a bar: how many eighths of it are lit, counted from its inner edge, its
+/// centre position 0..=1 along the bar from the centre out, and, in the one cell that holds
+/// the peak, where in it the peak is (0 at the inner edge, 1 at the outer).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
     pub eighths: usize,
     pub position: f64,
+    pub marker: Option<f64>,
 }
 
-/// `n` cells for a 0..=1 level, innermost first.
-pub fn cells(level: f64, n: usize) -> Vec<Cell> {
+/// `n` cells for a 0..=1 level and a 0..=1 held peak (0 = no marker), innermost first.
+pub fn cells(level: f64, peak: f64, n: usize) -> Vec<Cell> {
     let filled = level.clamp(0.0, 1.0) * n as f64;
+    let marked = (peak > 0.0).then(|| {
+        let at = peak.min(1.0) * n as f64;
+        let i = (at as usize).min(n - 1);
+        (i, (at - i as f64).min(1.0))
+    });
     (0..n)
         .map(|i| Cell {
             eighths: ((filled - i as f64).clamp(0.0, 1.0) * 8.0).round() as usize,
             position: (i as f64 + 0.5) / n as f64,
+            marker: marked.and_then(|(at, frac)| (at == i).then_some(frac)),
         })
         .collect()
 }
@@ -239,7 +277,8 @@ mod tests {
 
     #[test]
     fn cells_fill_innermost_first_in_eighths() {
-        let eighths = |l: f64| -> Vec<usize> { cells(l, 4).iter().map(|c| c.eighths).collect() };
+        let eighths =
+            |l: f64| -> Vec<usize> { cells(l, 0.0, 4).iter().map(|c| c.eighths).collect() };
         assert_eq!(eighths(0.0), [0, 0, 0, 0]);
         assert_eq!(eighths(0.5), [8, 8, 0, 0]);
         assert_eq!(eighths(0.375), [8, 4, 0, 0]);
@@ -250,8 +289,22 @@ mod tests {
 
     #[test]
     fn cell_positions_run_outward_from_the_centre() {
-        let p: Vec<f64> = cells(0.0, 4).iter().map(|c| c.position).collect();
+        let p: Vec<f64> = cells(0.0, 0.0, 4).iter().map(|c| c.position).collect();
         assert_eq!(p, [0.125, 0.375, 0.625, 0.875]);
+    }
+
+    #[test]
+    fn the_peak_marks_one_cell_at_its_place_in_it() {
+        let at = |peak: f64| -> Vec<Option<f64>> {
+            cells(0.0, peak, 4).iter().map(|c| c.marker).collect()
+        };
+        assert_eq!(at(0.0), [None; 4]);
+        let mid = at(0.6);
+        assert_eq!((mid[0], mid[1], mid[3]), (None, None, None));
+        assert!((mid[2].unwrap() - 0.4).abs() < 1e-9);
+        // Full scale is the outer edge of the last cell, and louder is clamped to it.
+        assert_eq!(at(1.0), [None, None, None, Some(1.0)]);
+        assert_eq!(at(3.0), [None, None, None, Some(1.0)]);
     }
 
     #[test]
@@ -259,14 +312,40 @@ mod tests {
         let mut c = Channel::default();
         let mut w = Window::default();
         w.add_sample(i16::MAX);
-        let r = c.step(&w, -60.0, 0.5);
+        let r = c.step(&w, -60.0, 0.5, 50.0);
         assert!(r.shown > 0.99 && !c.is_idle());
         let quiet = Window::default();
-        assert!(c.step(&quiet, -60.0, 0.5).shown > 0.4);
-        assert_eq!(c.step(&quiet, -60.0, 0.5).shown, 0.0);
-        c.step(&quiet, -60.0, 0.5);
-        c.step(&quiet, -60.0, 0.5);
+        assert!(c.step(&quiet, -60.0, 0.5, 50.0).shown > 0.4);
+        assert_eq!(c.step(&quiet, -60.0, 0.5, 50.0).shown, 0.0);
+        // The needle is down, the peak marker is still held, so the channel is not idle.
+        assert!(!c.is_idle());
+        // Hold (1200 ms) then 18 dB/s of 60 dB: 0.3 per second, so 4 s from full scale to the floor.
+        for _ in 0..(24 + 80) {
+            c.step(&quiet, -60.0, 0.5, 50.0);
+        }
         assert!(c.is_idle());
+    }
+
+    #[test]
+    fn the_peak_is_held_then_sinks_and_never_drops_below_the_needle() {
+        let mut c = Channel::default();
+        let mut loud = Window::default();
+        loud.add_sample(i16::MAX);
+        let quiet = Window::default();
+        assert!(c.step(&loud, -60.0, 0.001, 50.0).peak > 0.99);
+        // Held for the whole 1200 ms (24 ticks of 50 ms), then it starts to sink.
+        for _ in 0..24 {
+            assert!(c.step(&quiet, -60.0, 0.001, 50.0).peak > 0.99);
+        }
+        let falling = c.step(&quiet, -60.0, 0.001, 50.0).peak;
+        assert!((falling - (1.0 - 0.3 * 0.05)).abs() < 0.001, "{falling}");
+        // A needle slower than the marker keeps the marker above it.
+        let mut slow = Channel::default();
+        slow.step(&loud, -60.0, 0.0001, 50.0);
+        for _ in 0..200 {
+            let r = slow.step(&quiet, -60.0, 0.0001, 50.0);
+            assert!(r.peak >= r.shown);
+        }
     }
 
     #[test]
