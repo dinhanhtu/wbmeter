@@ -9,7 +9,7 @@ spectrum, no extra node in your filter chain.
 - One passive `pw-cat` monitor stream on the default sink. It never wakes an
   idle sink, and delivers nothing while nothing plays.
 - Silent and fully decayed: the process blocks on the pipe, no timer wakeups.
-- Prints one line of waybar JSON only when the value changes (default 50 ms
+- Prints one line of waybar JSON only when the value changes (default 25 ms
   steps, bars fall over 600 ms). Each channel is measured separately.
 - A white peak marker (3/8 of a cell wide) sits at the loudest recent peak: held 1.2 s,
   then sinks at 18 dB/s, like the meter in centuryplay.
@@ -39,8 +39,8 @@ waybar restarts it if `restart-interval` is set).
 
 ```
 --target NAME|ID   sink or node to meter (default: the default sink)
---bars N           cells per channel bar, 1-32 (default 8)
---interval MS      one reading per MS, 20-1000 (default 50)
+--bars N           cells per channel bar, 1-64 (default 8)
+--interval MS      one reading per MS, 20-1000 (default 25)
 --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
 --fall MS          time for the bars to fall from full scale (default 600)
 --plain            no colours: plain text, not Pango markup

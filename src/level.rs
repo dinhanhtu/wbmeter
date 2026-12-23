@@ -22,6 +22,15 @@ impl Window {
         self.n == 0
     }
 
+    /// Both windows as one: what a reading sees when it spans two ticks.
+    pub fn merged(self, other: Window) -> Window {
+        Window {
+            sum_sq: self.sum_sq + other.sum_sq,
+            peak: self.peak.max(other.peak),
+            n: self.n + other.n,
+        }
+    }
+
     pub fn rms(&self) -> f64 {
         if self.n == 0 {
             0.0
@@ -77,6 +86,10 @@ impl Stereo {
 pub const PEAK_HOLD_MS: f64 = 1200.0;
 pub const PEAK_FALL_DB_S: f64 = 18.0;
 
+/// Time for the needle to climb from the floor to full scale. Without it a window that happens
+/// to hold three of pw-cat's ~21 ms chunks instead of two jumps the bar.
+pub const RISE_MS: f64 = 80.0;
+
 /// One channel's displayed state: its needle and its held peak.
 #[derive(Default)]
 pub struct Channel {
@@ -114,7 +127,8 @@ impl Channel {
         } else {
             (dbfs(window.rms()), dbfs(f64::from(window.peak())))
         };
-        let shown = self.needle.step(normalise(db, floor_db), fall);
+        let target = normalise(db, floor_db).min(self.shown + dt_ms / RISE_MS);
+        let shown = self.needle.step(target, fall);
         self.shown = shown;
 
         let seen = normalise(peak_db, floor_db);
@@ -313,8 +327,10 @@ mod tests {
         let mut c = Channel::default();
         let mut w = Window::default();
         w.add_sample(i16::MAX);
+        // The needle climbs at most dt / RISE_MS per call: 50 ms of an 80 ms climb, then the rest.
         let r = c.step(&w, -60.0, 0.5, 50.0);
-        assert!(r.shown > 0.99 && !c.is_idle());
+        assert!((r.shown - 50.0 / RISE_MS).abs() < 1e-9 && !c.is_idle());
+        assert!(c.step(&w, -60.0, 0.5, 50.0).shown > 0.99);
         let quiet = Window::default();
         assert!(c.step(&quiet, -60.0, 0.5, 50.0).shown > 0.4);
         assert_eq!(c.step(&quiet, -60.0, 0.5, 50.0).shown, 0.0);

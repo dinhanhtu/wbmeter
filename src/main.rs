@@ -21,14 +21,16 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, PEAK, PEAK_EIGHTHS, TRACK};
+use level::{
+    cells, Cell, Channel, Reading, Stereo, Window, FILL, LABEL, PEAK, PEAK_EIGHTHS, TRACK,
+};
 
 const USAGE: &str = "\
 wbmeter [options]   waybar custom module: left and right VU bars, centre-out (exec, return-type json)
 
   --target NAME|ID   sink or node to meter (default: the default sink)
-  --bars N           cells per channel bar, 1-32 (default 8)
-  --interval MS      one reading per MS, 20-1000 (default 50)
+  --bars N           cells per channel bar, 1-64 (default 8)
+  --interval MS      one reading per MS, 20-1000 (default 25)
   --floor DB         dBFS shown as an empty bar, -90 to -20 (default -60)
   --fall MS          time for the bars to fall from full scale (default 600)
   --plain            no colours: bars are plain text, not Pango markup
@@ -47,7 +49,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         target: None,
         bars: 8,
-        interval: Duration::from_millis(50),
+        interval: Duration::from_millis(25),
         floor_db: -60.0,
         fall_ms: 600.0,
         colour: true,
@@ -57,7 +59,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "--target" => o.target = Some(value("--target")?),
-            "--bars" => o.bars = number(&value("--bars")?, "--bars", 1.0, 32.0)? as usize,
+            "--bars" => o.bars = number(&value("--bars")?, "--bars", 1.0, 64.0)? as usize,
             "--interval" => {
                 o.interval =
                     Duration::from_millis(
@@ -157,6 +159,7 @@ fn run(o: &Opts) -> Result<(), String> {
     let fall = tick_ms / o.fall_ms;
     let mut channels = [Channel::default(), Channel::default()];
     let mut stereo = Stereo::default();
+    let mut last_windows = [Window::default(); 2];
     // Waybar shows the module from the first line on, so say "silent" up front.
     let mut last = Line::level(&[Reading::SILENT; 2], o.bars, o.colour).json();
     emit_json(&last);
@@ -193,7 +196,13 @@ fn run(o: &Opts) -> Result<(), String> {
             deadline = Instant::now() + o.interval;
         }
 
-        let [left, right] = stereo.take();
+        // Each reading spans this tick and the last: two or three of pw-cat's chunks every time.
+        let now = stereo.take();
+        let [left, right] = [
+            last_windows[0].merged(now[0]),
+            last_windows[1].merged(now[1]),
+        ];
+        last_windows = now;
         let readings = [
             channels[0].step(&left, o.floor_db, fall, tick_ms),
             channels[1].step(&right, o.floor_db, fall, tick_ms),
@@ -386,7 +395,7 @@ mod tests {
         let o = parse_args(&[]).unwrap();
         assert!(o.target.is_none());
         assert_eq!(o.bars, 8);
-        assert_eq!(o.interval, Duration::from_millis(50));
+        assert_eq!(o.interval, Duration::from_millis(25));
     }
 
     #[test]
