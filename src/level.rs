@@ -193,8 +193,9 @@ pub fn ramp(position: f64) -> String {
 /// The unlit part of a bar, and the dim `L`, `R` and `|` around it.
 pub const TRACK: &str = "#143049";
 pub const LABEL: &str = "#4a6275";
-/// The peak marker.
-pub const PEAK: &str = "#f2f7ff";
+/// The peak marker: pure white, this many eighths of a cell wide.
+pub const PEAK: &str = "#ffffff";
+pub const PEAK_EIGHTHS: usize = 3;
 
 /// Left-aligned blocks, one to eight eighths of a cell wide.
 pub const FILL: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];

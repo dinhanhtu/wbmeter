@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, PEAK, TRACK};
+use level::{cells, Cell, Channel, Reading, Stereo, FILL, LABEL, PEAK, PEAK_EIGHTHS, TRACK};
 
 const USAGE: &str = "\
 wbmeter [options]   waybar custom module: left and right VU bars, centre-out (exec, return-type json)
@@ -300,22 +300,30 @@ impl Line {
 fn cell_markup(c: &Cell, mirrored: bool, colour: bool) -> String {
     let k = c.eighths.min(8);
     if let Some(frac) = c.marker {
-        // A thin line on the inner edge of the cell for the first half of it, on the outer edge
-        // for the rest. It replaces the bar's fill in that cell: the marker is the bar's tip.
-        let glyph = if (frac < 0.5) != mirrored {
-            '▏'
-        } else {
-            '▕'
-        };
+        // A line against the inner edge of the cell for the first half of it, against the outer
+        // edge for the rest. It replaces the bar's fill in that cell: the marker is the bar's tip.
+        let left_edge = (frac < 0.5) != mirrored;
         if !colour {
-            return glyph.to_string();
+            return if left_edge { '▌' } else { '▐' }.to_string();
         }
-        let bg = if k == 8 {
+        let rest = if k == 8 {
             level::ramp(c.position)
         } else {
             TRACK.to_string()
         };
-        return format!("<span foreground=\"{PEAK}\" background=\"{bg}\">{glyph}</span>");
+        // Left-aligned blocks only: a line on the right edge is the rest of the cell as the
+        // glyph, over the marker colour as its background.
+        return if left_edge {
+            format!(
+                "<span foreground=\"{PEAK}\" background=\"{rest}\">{}</span>",
+                FILL[PEAK_EIGHTHS - 1]
+            )
+        } else {
+            format!(
+                "<span foreground=\"{rest}\" background=\"{PEAK}\">{}</span>",
+                FILL[7 - PEAK_EIGHTHS]
+            )
+        };
     }
     if !colour {
         return match (k, mirrored) {
@@ -482,11 +490,20 @@ mod tests {
             marker: Some(frac),
         };
         // Right bar grows left to right: first half of the cell is its left edge.
-        assert_eq!(cell_markup(&at(0.2), false, false), "▏");
-        assert_eq!(cell_markup(&at(0.8), false, false), "▕");
+        assert_eq!(cell_markup(&at(0.2), false, false), "▌");
+        assert_eq!(cell_markup(&at(0.8), false, false), "▐");
         // Left bar is the mirror image.
-        assert_eq!(cell_markup(&at(0.2), true, false), "▕");
-        assert_eq!(cell_markup(&at(0.8), true, false), "▏");
+        assert_eq!(cell_markup(&at(0.2), true, false), "▐");
+        assert_eq!(cell_markup(&at(0.8), true, false), "▌");
+        // Coloured: 3/8 of the cell, from the left edge or (ink swapped) the right edge.
+        assert_eq!(
+            cell_markup(&at(0.2), false, true),
+            format!("<span foreground=\"{PEAK}\" background=\"{TRACK}\">▍</span>")
+        );
+        assert_eq!(
+            cell_markup(&at(0.8), false, true),
+            format!("<span foreground=\"{TRACK}\" background=\"{PEAK}\">▋</span>")
+        );
     }
 
     #[test]
@@ -498,11 +515,10 @@ mod tests {
             peak_db: -6.0,
         };
         let l = Line::level(&[r, r], 4, true);
-        let lit = format!("foreground=\"{PEAK}\" background=\"{TRACK}\">");
-        assert_eq!(l.text.matches(&lit).count(), 2, "{}", l.text);
+        assert_eq!(l.text.matches(PEAK).count(), 2, "{}", l.text);
         // Per side: 1 lit cell, 2 track cells and the marker; plus the L, | and R labels.
         assert_eq!(l.text.matches("<span").count(), 2 * (1 + 2 + 1) + 3);
         let plain = Line::level(&[r, r], 4, false);
-        assert_eq!(plain.text, "▏▁▁█ L | R █▁▁▕");
+        assert_eq!(plain.text, "▌▁▁█ L | R █▁▁▐");
     }
 }
