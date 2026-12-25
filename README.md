@@ -11,6 +11,7 @@ spectrum, no extra node in your filter chain.
 - Silent and fully decayed: the process blocks on the pipe, no timer wakeups.
 - Prints one line of waybar JSON only when the value changes (default 25 ms
   steps, bars fall over 600 ms). Each channel is measured separately.
+- Silent: prints an empty text, so waybar hides the meter until audio plays.
 - Each bar is a row of LED-like segments: teal through green and amber to rose, unlit ones faintly tinted with their zone, and the segment at the level fading in smoothly. A near-white segment marks the loudest recent peak: held 1.2 s,
   then sinks at 18 dB/s, like the meter in centuryplay.
 
@@ -27,12 +28,12 @@ Needs `pw-cat` (PipeWire) on `PATH`.
 }
 ```
 
-Classes: `silent`, `low`, `mid`, `high`, and `off` (pw-cat ended; wbmeter exits 1,
-waybar restarts it if `restart-interval` is set).
+Classes: `low`, `mid`, `high`, and `off` (pw-cat ended; wbmeter exits 1,
+waybar restarts it if `restart-interval` is set). When silent the text is empty,
+so the module hides; the class is still reported as `silent`.
 
 ```css
-#custom-meter.silent { opacity: 0.4; }
-#custom-meter.high   { color: #ff5555; }
+#custom-meter.high { color: #ff5555; }
 ```
 
 ## Options

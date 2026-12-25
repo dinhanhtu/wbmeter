@@ -5,6 +5,7 @@
 // and its 4 KiB pipe writes then arrive every ~21 ms (8 kHz mono would batch them
 // into 256 ms). Each window gets a peak and an RMS per channel (no FFT) and
 // a line of waybar JSON, a left and a right VU bar, is printed only when it changed.
+// Silent ticks print an empty text, so the applet hides the meter.
 // While nothing plays the process blocks on the pipe and wakes no timer.
 
 mod level;
@@ -158,7 +159,7 @@ fn run(o: &Opts) -> Result<(), String> {
     let mut channels = [Channel::default(), Channel::default()];
     let mut stereo = Stereo::default();
     let mut last_windows = [Window::default(); 2];
-    // Waybar shows the module from the first line on, so say "silent" up front.
+    // Start hidden: the first line reports silence, so the meter shows only with audio.
     let mut last = Line::level(&[Reading::SILENT; 2], o.bars, o.colour).json();
     emit_json(&last);
     let mut idle = true;
@@ -233,8 +234,17 @@ impl Line {
     /// `bars` is the cell count of each channel's bar; the class and percentage follow the louder one.
     fn level(readings: &[Reading; 2], bars: usize, colour: bool) -> Line {
         let loudest = readings[0].shown.max(readings[1].shown);
+        // Silent emits no text so waybar and quickshell hide the meter; the fixed line
+        // also keeps quiet-but-audible ticks from reprinting a changing tooltip.
+        if loudest < 0.02 {
+            return Line {
+                text: String::new(),
+                class: "silent",
+                percentage: 0,
+                tooltip: String::new(),
+            };
+        }
         let class = match loudest {
-            l if l < 0.02 => "silent",
             l if l < 0.5 => "low",
             l if l < 0.8 => "mid",
             _ => "high",
@@ -399,12 +409,21 @@ mod tests {
     }
 
     #[test]
-    fn silence_has_its_own_class_and_two_empty_bars() {
+    fn silence_hides_the_meter() {
         let l = Line::level(&[Reading::SILENT; 2], 4, false);
         assert_eq!(
-            (l.class, l.percentage, l.text.as_str()),
-            ("silent", 0, "▁▁▁▁ L | R ▁▁▁▁")
+            (l.class, l.percentage, l.text.as_str(), l.tooltip.as_str()),
+            ("silent", 0, "", "")
         );
+        // A held peak does not keep the meter on screen once the needle is silent.
+        let decaying = Reading {
+            shown: 0.01,
+            peak: 0.9,
+            db: f64::NEG_INFINITY,
+            peak_db: -6.0,
+        };
+        let l = Line::level(&[decaying; 2], 4, true);
+        assert_eq!((l.class, l.text.as_str()), ("silent", ""));
     }
 
     #[test]
@@ -430,7 +449,13 @@ mod tests {
 
     #[test]
     fn coloured_text_is_pango_spans_with_a_dim_track() {
-        let l = Line::level(&[Reading::SILENT; 2], 2, true);
+        let quiet = Reading {
+            shown: 0.05,
+            peak: 0.0,
+            db: -55.0,
+            peak_db: -50.0,
+        };
+        let l = Line::level(&[quiet; 2], 2, true);
         assert!(l
             .text
             .contains(&format!("<span foreground=\"{LABEL}\">|</span>")));
