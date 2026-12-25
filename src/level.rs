@@ -183,14 +183,23 @@ impl Ballistics {
     }
 }
 
-/// Colour of a bar cell at `position` 0..=1 along the bar from the centre out:
-/// green, through amber at 0.65, to red at the far end.
-pub fn ramp(position: f64) -> String {
-    const STOPS: [(f64, (u8, u8, u8)); 3] = [
-        (0.0, (0x4f, 0xd1, 0x8b)),
-        (0.65, (0xff, 0xc0, 0x40)),
-        (1.0, (0xff, 0x55, 0x55)),
-    ];
+type Rgb = (u8, u8, u8);
+
+/// Teal, through green and amber, to rose at the far end of a bar.
+const STOPS: [(f64, Rgb); 5] = [
+    (0.0, (0x2d, 0xd4, 0xbf)),
+    (0.45, (0x4a, 0xde, 0x80)),
+    (0.72, (0xfa, 0xcc, 0x15)),
+    (0.88, (0xfb, 0x92, 0x3c)),
+    (1.0, (0xfb, 0x71, 0x85)),
+];
+
+/// The dark base of an unlit segment, and how much of its own ramp colour an unlit segment
+/// keeps, so the dark end of the scale still reads as amber and rose.
+const TRACK_RGB: Rgb = (0x14, 0x30, 0x49);
+const GHOST: f64 = 0.16;
+
+fn ramp_rgb(position: f64) -> Rgb {
     let l = position.clamp(0.0, 1.0);
     let hi = STOPS
         .iter()
@@ -198,18 +207,30 @@ pub fn ramp(position: f64) -> String {
         .unwrap_or(STOPS.len() - 1)
         .max(1);
     let ((a0, c0), (a1, c1)) = (STOPS[hi - 1], STOPS[hi]);
-    let t = (l - a0) / (a1 - a0);
+    blend(c0, c1, (l - a0) / (a1 - a0))
+}
+
+fn blend(a: Rgb, b: Rgb, t: f64) -> Rgb {
     let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
-    let (r, g, b) = (mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2));
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn hex((r, g, b): Rgb) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// The unlit part of a bar, and the dim `L`, `R` and `|` around it.
-pub const TRACK: &str = "#143049";
+/// Colour of a segment that is `amount` (0..=1) lit: its ghost when dark, its ramp colour when
+/// full, and a fade in between, so the end of a bar glides instead of stepping a cell at a time.
+pub fn segment(position: f64, amount: f64) -> String {
+    let on = ramp_rgb(position);
+    let ghost = blend(TRACK_RGB, on, GHOST);
+    hex(blend(ghost, on, amount.clamp(0.0, 1.0)))
+}
+
+/// The dim `L`, `R` and `|` around the bars.
 pub const LABEL: &str = "#4a6275";
-/// The peak marker: pure white, this many eighths of a cell wide.
-pub const PEAK: &str = "#ffffff";
-pub const PEAK_EIGHTHS: usize = 3;
+/// The peak marker: a whole segment in this near-white.
+pub const PEAK: &str = "#f0f9ff";
 
 /// Left-aligned blocks, one to eight eighths of a cell wide.
 pub const FILL: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
@@ -244,6 +265,10 @@ pub fn cells(level: f64, peak: f64, n: usize) -> Vec<Cell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ramp_hex(position: f64) -> String {
+        hex(ramp_rgb(position))
+    }
 
     fn s16(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
@@ -397,11 +422,23 @@ mod tests {
     }
 
     #[test]
-    fn ramp_runs_green_amber_red() {
-        assert_eq!(ramp(0.0), "#4fd18b");
-        assert_eq!(ramp(0.65), "#ffc040");
-        assert_eq!(ramp(1.0), "#ff5555");
-        assert_eq!(ramp(3.0), "#ff5555");
-        assert_eq!(ramp(-1.0), "#4fd18b");
+    fn ramp_runs_teal_green_amber_rose() {
+        assert_eq!(ramp_hex(0.0), "#2dd4bf");
+        assert_eq!(ramp_hex(0.45), "#4ade80");
+        assert_eq!(ramp_hex(0.72), "#facc15");
+        assert_eq!(ramp_hex(1.0), "#fb7185");
+        assert_eq!(ramp_hex(3.0), "#fb7185");
+        assert_eq!(ramp_hex(-1.0), "#2dd4bf");
+    }
+
+    #[test]
+    fn a_segment_fades_from_a_tinted_ghost_to_its_ramp_colour() {
+        assert_eq!(segment(0.72, 1.0), ramp_hex(0.72));
+        assert_eq!(segment(0.72, 2.0), ramp_hex(0.72));
+        let ghost = segment(0.72, 0.0);
+        assert_ne!(ghost, ramp_hex(0.72));
+        assert_ne!(segment(0.72, 0.5), ghost);
+        // The dark end of the scale keeps a hint of its own colour: amber's ghost is not rose's.
+        assert_ne!(segment(0.72, 0.0), segment(1.0, 0.0));
     }
 }
