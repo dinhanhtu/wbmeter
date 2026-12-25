@@ -1,0 +1,83 @@
+{
+  "mcpServers": {
+    "project-hub": {
+      "command": "em",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "PROJECT_ROOT": "."
+      }
+    },
+    "ai-hub": {
+      "command": "ai-hub-server",
+      "args": [
+        "--mcp"
+      ]
+    },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ]
+    },
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp"
+      ]
+    },
+    "serena": {
+      "command": "serena",
+      "args": [
+        "start-mcp-server",
+        "--context=claude-code",
+        "--project-from-cwd"
+      ]
+    },
+    "memory": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ]
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "."
+      ]
+    },
+    "sequential-thinking": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-sequential-thinking"
+      ]
+    },
+    "figlens": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@runkids/figlens",
+        "mcp",
+        "--root",
+        "."
+      ]
+    },
+    "em-router": {
+      "command": "em",
+      "args": [
+        "mcp-router"
+      ],
+      "env": {
+        "EM_SDD_MODEL": "sdd-assistant",
+        "EM_ROUTER_TIMEOUT": "15000"
+      }
+    }
+  }
+}
